@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { BodycamService } from '../bodycam/bodycam.service';
 import { GpsRadioService } from '../gps-radio/gps-radio.service';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AppEventosService } from './app-movil/app-eventos.service';
 import { haversineM, parseDolphinDate } from './geo.util';
 import { PrediccionClient } from './prediccion.client';
 import { formatoLima } from './turnos.util';
@@ -38,7 +39,14 @@ export interface Movil extends Recurso {
   velocidad: number;
   estado_radio: string;
   jurisdiccion: { id: number; nombre: string; aproximada: boolean } | null;
+  // De dónde sale la posición mostrada: la radio TETRA o la app de la móvil (la más reciente de las dos)
+  fuente_gps: 'RADIO' | 'APP' | null;
+  // App de la móvil vinculada en este turno (APP_DESPACHO), si hay
+  app: { usuario: string; dispositivo: string | null; ultimo_reporte: string | null; conectada: boolean } | null;
 }
+
+// Móviles sin radio TETRA: se registran en RadioAssignment con un código que empieza así (p. ej. APP-01)
+export const PREFIJO_SIN_RADIO = 'APP-';
 
 const minutosDesde = (d: Date | null, ahora: number) =>
   d ? Math.max(0, Math.round((ahora - d.getTime()) / 60000)) : null;
@@ -54,7 +62,19 @@ export class MovilesService {
     private readonly bodycams: BodycamService,
     private readonly prisma: PrismaService,
     private readonly prediccion: PrediccionClient,
+    private readonly appEventos: AppEventosService,
   ) {}
+
+  /** Última posición de la app de cada móvil con turno abierto (si hay dos celulares, la más reciente). */
+  private async posicionesApp() {
+    const links = await this.prisma.unitAppLink.findMany({ where: { ended_at: null }, orderBy: { started_at: 'desc' } });
+    const out = new Map<string, (typeof links)[number]>();
+    for (const l of links) {
+      const prev = out.get(l.unit_issi);
+      if (!prev || (l.fix_at && (!prev.fix_at || l.fix_at > prev.fix_at))) out.set(l.unit_issi, l);
+    }
+    return out;
+  }
 
   private async despachosAbiertos() {
     const abiertos = await this.prisma.dispatch.findMany({
@@ -91,37 +111,76 @@ export class MovilesService {
     }
     const [fd, hd] = formatoLima(desde).split(' ');
     const [fh, hh] = formatoLima(hasta).split(' ');
-    return (await this.gps.findHistorico(id, fd, hd, fh, hh))
-      .map((p: any) => ({ lat: Number(p.latitud), lng: Number(p.longitud), t: parseDolphinDate(p.fechaHora), velocidad: Number(p.velocidad) || 0 }))
-      .filter((p) => p.t && coordValida(p.lat, p.lng)) as { lat: number; lng: number; t: Date; velocidad: number | null }[];
+    type Punto = { lat: number; lng: number; t: Date; velocidad: number | null };
+    const [radio, app] = await Promise.all([
+      id.startsWith(PREFIJO_SIN_RADIO) ? Promise.resolve([] as any[]) : this.gps.findHistorico(id, fd, hd, fh, hh),
+      // Lo que mandó la app de la móvil en ese rango (las radios a pie no tienen app)
+      tipo === 'MOVIL'
+        ? this.prisma.unitAppPosition.findMany({
+            where: { unit_issi: id, recorded_at: { gte: desde, lte: hasta } },
+            orderBy: { recorded_at: 'asc' },
+            select: { lat: true, lng: true, recorded_at: true, speed_kmh: true },
+          })
+        : Promise.resolve([]),
+    ]);
+    const puntos = [
+      ...(radio as any[])
+        .map((p: any) => ({ lat: Number(p.latitud), lng: Number(p.longitud), t: parseDolphinDate(p.fechaHora), velocidad: Number(p.velocidad) || 0 }))
+        .filter((p) => p.t && coordValida(p.lat, p.lng)),
+      ...app.map((p) => ({ lat: p.lat, lng: p.lng, t: p.recorded_at, velocidad: p.speed_kmh })),
+    ] as Punto[];
+    return app.length ? puntos.sort((a, b) => a.t.getTime() - b.t.getTime()) : puntos;
   }
 
   // ─── Móviles (radio TETRA fija en el vehículo) ─────────────────────────────
   async listar(): Promise<Movil[]> {
-    const [radios, abiertos, fuera] = await Promise.all([this.gps.findAllIncludingOffline(), this.despachosAbiertos(), this.fueraDeServicio()]);
+    const [radios, abiertos, fuera, app, sinRadio] = await Promise.all([
+      this.gps.findAllIncludingOffline(),
+      this.despachosAbiertos(),
+      this.fueraDeServicio(),
+      this.posicionesApp(),
+      this.prisma.radioAssignment.findMany({ where: { issi: { startsWith: PREFIJO_SIN_RADIO }, unit_kind: { not: 'A_PIE' } } }),
+    ]);
     const ahora = Date.now();
     const out: Movil[] = [];
-    for (const r of radios) {
+    const vistas = new Set<string>();
+    // Móviles sin radio: no vienen de Dolphin, solo tienen la posición de la app
+    const filas: any[] = [
+      ...radios,
+      ...sinRadio.map((a) => ({ issi: a.issi, unicocodigo: a.unit_code, clase: a.unit_kind, es_movil: true, estado: 'SIN_RADIO' })),
+    ];
+    for (const r of filas) {
       if (!r.es_movil) continue; // vehículo por tipo de Dolphin o por asignación local
-      const fecha = parseDolphinDate(r.fechaHora);
-      const valida = coordValida(r.latitud, r.longitud);
-      const minutos = minutosDesde(fecha, ahora);
       const issi = String(r.issi);
-      const lat = valida ? Number(r.latitud) : null;
-      const lng = valida ? Number(r.longitud) : null;
+      if (vistas.has(issi)) continue;
+      vistas.add(issi);
+      const fechaRadio = parseDolphinDate(r.fechaHora);
+      const radioValida = coordValida(r.latitud, r.longitud);
+      // Posición: la más reciente entre la radio y la app de la móvil
+      const a = app.get(issi);
+      const usarApp = !!(a?.fix_at && coordValida(a.lat, a.lng) && (!radioValida || !fechaRadio || a.fix_at > fechaRadio));
+      const fecha = usarApp ? a!.fix_at : fechaRadio;
+      const valida = usarApp || radioValida;
+      const minutos = minutosDesde(fecha, ahora);
+      const lat = usarApp ? a!.lat : radioValida ? Number(r.latitud) : null;
+      const lng = usarApp ? a!.lng : radioValida ? Number(r.longitud) : null;
       out.push({
         tipo: 'MOVIL',
         id: issi,
         issi,
-        codigo: String(r.unicocodigo ?? '').trim() || `ISSI ${issi}`,
+        codigo: String(r.unicocodigo ?? a?.unit_code ?? '').trim() || `ISSI ${issi}`,
         subtipo: r.clase === 'MOTO' ? 'MOTO' : 'CAMION',
         lat,
         lng,
-        velocidad: Number(r.velocidad) || 0,
+        velocidad: usarApp ? Math.round(a!.speed_kmh ?? 0) : Number(r.velocidad) || 0,
         estado_radio: r.estado,
         ultimo_reporte: fecha ? fecha.toISOString() : null,
         minutos_sin_reporte: minutos,
         en_linea: valida && minutos !== null && minutos <= MINUTOS_EN_LINEA,
+        fuente_gps: usarApp ? 'APP' : radioValida ? 'RADIO' : null,
+        app: a
+          ? { usuario: a.username, dispositivo: a.device, ultimo_reporte: a.fix_at?.toISOString() ?? null, conectada: this.appEventos.conectados(issi) > 0 }
+          : null,
         despacho_abierto: abiertos.get(`MOVIL:${issi}`) ?? null,
         fuera_servicio: fuera.has(`MOVIL:${issi}`),
         fuera_servicio_motivo: fuera.get(`MOVIL:${issi}`) ?? null,

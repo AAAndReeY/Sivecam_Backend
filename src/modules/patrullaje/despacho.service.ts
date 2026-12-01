@@ -15,6 +15,8 @@ import { MovilesService, Recurso, TipoRecurso } from './moviles.service';
 import { PrediccionClient } from './prediccion.client';
 import { AsignarDto, CerrarDto, TipoIncidenciaDto } from './dto';
 import { ORDEN_PRIORIDAD, clasePorDefecto, clasificar, normalizarTipo } from './tipos-incidencia';
+import { AppEventosService } from './app-movil/app-eventos.service';
+import { despachoParaApp } from './app-movil/formato';
 
 // Llegada automática: la radio de la móvil asignada reporta a esta distancia o menos del punto.
 export const RADIO_LLEGADA_M = 75;
@@ -58,7 +60,13 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
     private readonly moviles: MovilesService,
     private readonly prediccion: PrediccionClient,
     private readonly camaras: CamarasService,
+    private readonly appEventos: AppEventosService,
   ) {}
+
+  /** Avisa al instante a la app de la móvil (si tiene una conectada) que su despacho cambió. */
+  private avisarApp(d: { resource_type: string; unit_issi: string }) {
+    if (d.resource_type === 'MOVIL') this.appEventos.emitir(d.unit_issi, 'despacho', despachoParaApp(d));
+  }
 
   onModuleInit() {
     this.timer = setInterval(() => void this.revisarLlegadas(), REVISION_MS);
@@ -278,6 +286,7 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
       changes: { recurso: tipo, codigo: movil.codigo, incidencia: dto.incident_code, prioridad, grupo: groupId, rank: dto.rank, eta_s: dto.eta_s },
       performed_by: usuario,
     });
+    this.avisarApp(d);
     return this.conTiempos(d, movil);
   }
 
@@ -371,10 +380,11 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
         const reporte = new Date(m.ultimo_reporte);
         if (reporte <= d.assigned_at) continue;
         if (haversineM(m as any, d) <= RADIO_LLEGADA_M) {
-          await this.prisma.dispatch.update({
+          const act = await this.prisma.dispatch.update({
             where: { id: d.id },
             data: { status: 'EN_LUGAR', arrived_at: reporte },
           });
+          this.avisarApp(act);
           await this.audit.log({
             action: 'LLEGADA_AUTOMATICA',
             entity: 'Dispatch',
@@ -391,14 +401,36 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async marcarLlegada(id: string, usuario?: string) {
+  /** Llegada marcada a mano: desde la central (LLEGADA_MANUAL) o por la unidad desde la app (LLEGADA_APP). */
+  async marcarLlegada(id: string, usuario?: string, accion: 'LLEGADA_MANUAL' | 'LLEGADA_APP' = 'LLEGADA_MANUAL') {
     const d = await this.prisma.dispatch.findUnique({ where: { id } });
     if (!d) throw new NotFoundException('Despacho no encontrado');
+    if (d.status === 'CERRADO' || d.status === 'CANCELADO') throw new ConflictException('Este despacho ya está cerrado');
+    if (d.status === 'EN_LUGAR') return d;
     const r = await this.prisma.dispatch.update({
       where: { id },
       data: { status: 'EN_LUGAR', arrived_at: d.arrived_at ?? new Date() },
     });
-    await this.audit.log({ action: 'LLEGADA_MANUAL', entity: 'Dispatch', entity_id: id, performed_by: usuario });
+    await this.audit.log({ action: accion, entity: 'Dispatch', entity_id: id, changes: { movil: d.unit_code }, performed_by: usuario });
+    this.avisarApp(r);
+    return r;
+  }
+
+  /** La unidad confirmó desde la app que va en camino (antes solo se suponía al asignar). */
+  async confirmarEnCamino(id: string, usuario?: string) {
+    const d = await this.prisma.dispatch.findUnique({ where: { id } });
+    if (!d) throw new NotFoundException('Despacho no encontrado');
+    if (d.status !== 'ASIGNADO') throw new ConflictException('El despacho ya no está pendiente de llegada');
+    if (d.en_route_at) return d;
+    const r = await this.prisma.dispatch.update({ where: { id }, data: { en_route_at: new Date() } });
+    await this.audit.log({
+      action: 'EN_CAMINO_APP',
+      entity: 'Dispatch',
+      entity_id: id,
+      changes: { movil: d.unit_code, segundos_desde_asignacion: Math.round((r.en_route_at!.getTime() - d.assigned_at.getTime()) / 1000) },
+      performed_by: usuario,
+    });
+    this.avisarApp(r);
     return r;
   }
 
@@ -423,6 +455,7 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
       changes: { movil: d.unit_code, resultado: r.result, ...(notas ? { notas } : {}) },
       performed_by: usuario,
     });
+    this.avisarApp(r);
     return r;
   }
 
