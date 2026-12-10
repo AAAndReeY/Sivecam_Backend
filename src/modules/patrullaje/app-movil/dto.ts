@@ -15,6 +15,21 @@ import {
   ValidateNested,
 } from 'class-validator';
 
+/** Reporte de una parada de la ruta: área despejada (tras cumplir la permanencia) o una novedad. */
+export class ReportarParadaDto {
+  @IsIn(['DESPEJADO', 'NOVEDAD'])
+  estado: 'DESPEJADO' | 'NOVEDAD';
+
+  @IsOptional()
+  @IsIn(['SOSPECHOSOS', 'ALCOHOL_DROGAS', 'VEHICULO', 'RINA', 'DELITO', 'ALUMBRADO', 'OTRO'])
+  tipo?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  nota?: string;
+}
+
 /** La móvil del sereno no está en la lista (no tiene radio TETRA): la registra desde la app. */
 export class RegistrarMovilDto {
   // Código con el que la central conoce la móvil, p. ej. "ORION 91" o "HERMES 12"
@@ -44,6 +59,12 @@ export class IniciarTurnoDto {
   @IsString()
   @MaxLength(120)
   dispositivo?: string;
+
+  // Sereno que va con el conductor en este turno
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  acompanante?: string;
 }
 
 export class PuntoGpsDto {
@@ -87,4 +108,54 @@ export class GpsDto {
   @ValidateNested({ each: true })
   @Type(() => PuntoGpsDto)
   puntos: PuntoGpsDto[];
+}
+
+/** "No puedo atender": motivo (y nota si es OTRO). */
+export class RechazarDespachoDto {
+  @IsIn(['OTRA_EMERGENCIA', 'AVERIA', 'COMBUSTIBLE', 'LEJOS', 'SIN_PERSONAL', 'OTRO'])
+  motivo: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  nota?: string;
+}
+
+/** Pedir apoyo (con una nota opcional). */
+export class PedirApoyoDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  nota?: string;
+}
+
+/** Hecho que la móvil encontró patrullando. */
+export class ReportarIncidenciaDto {
+  @IsIn(['ROBO', 'RINA', 'VIOLENCIA_FAMILIAR', 'ACCIDENTE', 'CONSUMO', 'SOSPECHOSOS', 'EMERGENCIA_MEDICA', 'OTRO'])
+  tipo: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  nota?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  lat?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  lng?: number;
+}
+
+/** Sereno acompañante del turno (lo escribe el conductor). */
+export class TripulacionDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  acompanante?: string;
 }

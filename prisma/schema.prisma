@@ -412,6 +412,12 @@ model PatrolPlan {
   duration_s      Int?
   model_version   String?
   created_by      String?
+  // Fijada por el operador: el recálculo automático no la toca
+  locked          Boolean          @default(false)
+  locked_by       String?
+  // Última vez que se recalculó (manual o automático) y versión (v1, v2, ...)
+  recalculated_at DateTime?
+  revision        Int              @default(1)
   stops           PatrolStop[]
   created_at      DateTime         @default(now())
   updated_at      DateTime         @updatedAt
@@ -431,6 +437,13 @@ model PatrolStop {
   level      String?
   reason     String?
   dwell_min  Int        @default(10)
+  // Desde la app de la móvil: llegó (entró al radio), cumplió la permanencia y reportó cómo estaba la zona
+  arrived_at    DateTime?
+  completed_at  DateTime?
+  report_status String? // DESPEJADO | NOVEDAD
+  report_type   String? // tipo de novedad (SOSPECHOSOS, ALCOHOL_DROGAS, ...)
+  report_note   String?
+  reported_by   String?
   // Cumplimiento medido con el histórico GPS de la radio
   visited_at DateTime?
   dwell_s    Int?
@@ -471,6 +484,18 @@ model Dispatch {
   closed_at              DateTime?
   // La unidad confirmó desde la app de la móvil que va en camino (APP_DESPACHO)
   en_route_at            DateTime?
+  // Respuesta de la unidad en la app: aceptó (y va en camino) o no puede atender (motivo). Sin respuesta en
+  // 15 s se avisa a la central (no_response_at)
+  accepted_at            DateTime?
+  rejected_at            DateTime?
+  reject_reason          String?
+  reject_note            String?
+  no_response_at         DateTime?
+  // Cómo se registró la llegada: GPS (automática), APP (la unidad) o CENTRAL (el operador)
+  arrival_source         String?
+  // Quién cerró: APP (la unidad desde la app) o CENTRAL (el operador), y su usuario
+  closed_source          String?
+  closed_by              String?
   notes                  String?
   // Varias unidades a una misma emergencia comparten group_id (inc-<id de incidencia> o uuid del punto marcado)
   group_id               String?
@@ -487,6 +512,23 @@ model Dispatch {
   @@index([status])
   @@index([unit_issi])
   @@index([group_id])
+}
+
+// Fotos que la unidad toma al atender un despacho (desde la app de la móvil). El archivo va en el disco del
+// servidor (DESPACHO_FOTOS_DIR, por defecto ./uploads/despachos/<dispatch_id>/<id>.jpg); aquí solo los datos.
+model DispatchPhoto {
+  id          String    @id @default(uuid())
+  dispatch_id String
+  file        String // ruta relativa dentro de DESPACHO_FOTOS_DIR
+  mime        String
+  size_bytes  Int
+  lat         Float?
+  lng         Float?
+  taken_at    DateTime?
+  uploaded_by String
+  created_at  DateTime  @default(now())
+
+  @@index([dispatch_id])
 }
 
 // "Fuera de servicio" marcado por la torre: la unidad no se sugiere ni recibe ruta hasta que vuelva.
@@ -554,6 +596,8 @@ model UnitAppLink {
   user_id      String
   username     String
   device       String?
+  // Tripulación del turno: quien inicia sesión es el conductor; el sereno acompañante se escribe al empezar
+  companion    String?
   started_at   DateTime  @default(now())
   ended_at     DateTime?
   // Última posición recibida del celular
@@ -583,4 +627,65 @@ model UnitAppPosition {
   received_at DateTime @default(now())
 
   @@index([unit_issi, recorded_at])
+}
+
+// Datos del vehículo de cada móvil (para la ficha): placa, modelo, odómetro y mantenimiento.
+// El odómetro actual = odometer_km (lectura tomada en odometer_at) + km recorridos por GPS desde entonces.
+model UnitVehicle {
+  unit_issi        String    @id
+  plate            String?
+  model            String?
+  odometer_km      Float?
+  odometer_at      DateTime?
+  next_service_km  Float?
+  bodycam          String?
+  notes            String?
+  updated_by       String?
+  updated_at       DateTime  @updatedAt
+}
+
+// Configuración del motor de rutas inteligentes (una sola fila, id = 1)
+model PatrolConfig {
+  id               Int      @id @default(1)
+  // Peso 0-10 por tipo de incidencia (clave = tipo normalizado); suma prioridad a las zonas con esos hechos recientes
+  weights          Json?
+  // Recalcular solas las rutas inteligentes activas cada N min (null = no)
+  recalc_min       Int?
+  // Ventana de incidencias recientes que pesan en la ruta y en el mapa de calor (horas)
+  heat_hours       Int      @default(72)
+  // No repetir una parada visitada hace menos de N min (al recalcular)
+  no_repeat_min    Int      @default(30)
+  // Sumar las alertas de cámaras (MIT) recientes como punto caliente
+  use_camera_alerts Boolean @default(true)
+  // Repetir zonas entre móviles de la misma jurisdicción
+  allow_shared     Boolean  @default(false)
+  updated_by       String?
+  updated_at       DateTime @updatedAt
+}
+
+// Calle o punto bloqueado por el operador: las rutas no ponen paradas ahí y la app lo muestra
+model BlockedPoint {
+  id          String    @id @default(uuid())
+  lat         Float
+  lng         Float
+  radius_m    Int       @default(150)
+  reason      String
+  until       DateTime?
+  created_by  String?
+  created_at  DateTime  @default(now())
+  removed_at  DateTime?
+}
+
+// Mensaje de la central a la app de una móvil (o de la móvil a la central: from_unit = true)
+model UnitMessage {
+  id          String    @id @default(uuid())
+  unit_issi   String
+  unit_code   String?
+  text        String
+  from_unit   Boolean   @default(false)
+  sent_by     String?
+  created_at  DateTime  @default(now())
+  read_at     DateTime?
+
+  @@index([unit_issi, created_at])
 }

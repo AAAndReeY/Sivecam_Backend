@@ -128,3 +128,91 @@ export async function matrizHaciaDestino(origenes: LatLng[], destino: LatLng) {
     return { fuente: 'estimado' as const, ...estimarRuta(o, destino) };
   });
 }
+
+/** Distancia (m) de un punto a una línea [lat, lng][] (aproximación plana; suficiente a escala de distrito). */
+export function distanciaALinea(p: LatLng, linea: [number, number][]): number {
+  if (!linea?.length) return Infinity;
+  if (linea.length === 1) return haversineM(p, { lat: linea[0][0], lng: linea[0][1] });
+  const kx = 111320 * Math.cos((p.lat * Math.PI) / 180);
+  const ky = 110540;
+  let min = Infinity;
+  for (let i = 1; i < linea.length; i++) {
+    const ax = (linea[i - 1][1] - p.lng) * kx, ay = (linea[i - 1][0] - p.lat) * ky;
+    const bx = (linea[i][1] - p.lng) * kx, by = (linea[i][0] - p.lat) * ky;
+    const dx = bx - ax, dy = by - ay;
+    const l2 = dx * dx + dy * dy;
+    const t = l2 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / l2)) : 0;
+    const d = Math.hypot(ax + t * dx, ay + t * dy);
+    if (d < min) min = d;
+  }
+  return min;
+}
+
+const GIRO: Record<string, string> = {
+  left: 'Gira a la izquierda',
+  right: 'Gira a la derecha',
+  'slight left': 'Mantente a la izquierda',
+  'slight right': 'Mantente a la derecha',
+  'sharp left': 'Gira fuerte a la izquierda',
+  'sharp right': 'Gira fuerte a la derecha',
+  straight: 'Sigue recto',
+  uturn: 'Da la vuelta en U',
+};
+
+/** Indicación en español de una maniobra de OSRM ("Gira a la derecha en Jr. Los Jazmines"). */
+export function textoManiobra(m: { type: string; modifier?: string }, calle?: string, salida?: number) {
+  const en = calle ? ` en ${calle}` : '';
+  switch (m.type) {
+    case 'depart':
+      return `Sal${calle ? ` por ${calle}` : ''}`;
+    case 'arrive':
+      return 'Llegaste al punto';
+    case 'roundabout':
+    case 'rotary':
+      return `En el óvalo toma la ${salida ?? 1}.ª salida${calle ? ` hacia ${calle}` : ''}`;
+    case 'continue':
+    case 'new name':
+      return `Continúa${calle ? ` por ${calle}` : ''}`;
+    default:
+      return `${GIRO[m.modifier ?? ''] ?? 'Continúa'}${en}`;
+  }
+}
+
+/** Ruta por calles con indicaciones paso a paso (para la app). null si OSRM no responde. */
+export async function rutaConPasos(pts: LatLng[]) {
+  const js = pts.length >= 2 ? await osrmGet(`/route/v1/driving/${coords(pts)}?overview=full&geometries=geojson&steps=true`, 6000) : null;
+  const r = js?.routes?.[0];
+  if (!r) return null;
+  const pasos: { texto: string; distancia_m: number; lat: number; lng: number; giro: string }[] = [];
+  for (const leg of r.legs ?? []) {
+    for (const st of leg.steps ?? []) {
+      const [lng, lat] = st.maneuver.location;
+      pasos.push({
+        texto: textoManiobra(st.maneuver, st.name || undefined, st.maneuver.exit),
+        distancia_m: Math.round(st.distance),
+        lat,
+        lng,
+        giro: st.maneuver.type === 'arrive' ? 'llegada' : st.maneuver.modifier ?? st.maneuver.type,
+      });
+    }
+  }
+  return {
+    geometry: (r.geometry.coordinates as [number, number][]).map(([lng, lat]) => [lat, lng]) as [number, number][],
+    distance_m: Math.round(r.distance),
+    duration_s: Math.round(r.duration),
+    pasos,
+  };
+}
+
+/** Km recorridos por una lista de puntos en orden (descarta saltos imposibles del GPS). */
+export function kmDeRecorrido(puntos: { lat: number; lng: number; t: Date }[]): number {
+  let m = 0;
+  for (let i = 1; i < puntos.length; i++) {
+    const d = haversineM(puntos[i - 1], puntos[i]);
+    const s = Math.max(1, (puntos[i].t.getTime() - puntos[i - 1].t.getTime()) / 1000);
+    if (d < 5) continue; // ruido estando quieto
+    if (d / s > 45) continue; // > 160 km/h: salto del GPS
+    m += d;
+  }
+  return Math.round(m / 100) / 10;
+}

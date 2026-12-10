@@ -1,7 +1,7 @@
 import { Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
-import { haversineM } from './geo.util';
+import { distanciaALinea, haversineM } from './geo.util';
 import { MINUTOS_EN_LINEA, MovilesService } from './moviles.service';
 import { PrediccionClient } from './prediccion.client';
 import { turnoActual } from './turnos.util';
@@ -13,6 +13,7 @@ import { turnoActual } from './turnos.util';
  *  - SIN_REPORTE: móvil o radio portátil que venía reportando (RACHA_EN_LINEA revisiones seguidas) y dejó de hacerlo.
  *    Las bodycams no entran: entran y salen de línea todo el tiempo y solo meterían ruido.
  *  - JURISDICCION_SIN_MOVIL: jurisdicción sin ninguna móvil con GPS en servicio.
+ *  - DESVIADO: móvil con ruta del turno y sin despacho a más de DESVIO_M de su recorrido (dos revisiones seguidas).
  * La torre puede marcarlas como atendidas; todas quedan como historial (PatrolAlert).
  */
 const REVISION_MS = 60_000;
@@ -21,8 +22,12 @@ const MOVIMIENTO_M = 40; // menos que esto no cuenta como moverse (ruido del GPS
 const RADIO_PARADA_M = 150;
 const SIN_REPORTE_MAX_MIN = 180; // más viejo que esto ya no es "dejó de reportar", es "apagada"
 const RACHA_EN_LINEA = 3; // revisiones seguidas en línea antes de que una caída cuente como "dejó de reportar"
+const DESVIO_M = 300; // más lejos que esto de su ruta (y de sus paradas) = se desvió
 
-export type TipoAlerta = 'DETENIDA' | 'FUERA_JURISDICCION' | 'SIN_REPORTE' | 'JURISDICCION_SIN_MOVIL';
+export type TipoAlerta = 'DETENIDA' | 'FUERA_JURISDICCION' | 'SIN_REPORTE' | 'JURISDICCION_SIN_MOVIL' | 'DESVIADO';
+// Las que esta revisión abre y cierra sola; otras (NOVEDAD_PARADA, APOYO, REPORTE_MOVIL, RECHAZO_DESPACHO,
+// SIN_RESPUESTA, ALERTA_CAMARA: las genera una persona o un despacho) no las toca
+const TIPOS_AUTOMATICOS: TipoAlerta[] = ['DETENIDA', 'FUERA_JURISDICCION', 'SIN_REPORTE', 'JURISDICCION_SIN_MOVIL', 'DESVIADO'];
 
 interface Condicion {
   key: string; // tipo + unidad o jurisdicción
@@ -46,8 +51,9 @@ export class AlertasService implements OnModuleInit, OnModuleDestroy {
   // Revisiones seguidas en línea por unidad y las que cayeron (para "dejó de reportar")
   private racha = new Map<string, number>();
   private cayeron = new Set<string>();
-  // Fuera de jurisdicción: cuántas revisiones seguidas
+  // Fuera de jurisdicción / desviada de su ruta: cuántas revisiones seguidas
   private fueraJur = new Map<string, number>();
+  private desvios = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -88,7 +94,14 @@ export class AlertasService implements OnModuleInit, OnModuleDestroy {
   async atender(id: string, usuario?: string) {
     const a = await this.prisma.patrolAlert.findUnique({ where: { id } });
     if (!a) throw new NotFoundException('Alerta no encontrada');
-    const r = await this.prisma.patrolAlert.update({ where: { id }, data: { acknowledged_by: usuario, acknowledged_at: new Date() } });
+    // Las automáticas se cierran solas cuando la condición pasa; las que generó una persona o un despacho
+    // (apoyo, reporte, novedad, rechazo, sin respuesta, cámara) se cierran al atenderlas
+    const manual = !(TIPOS_AUTOMATICOS as string[]).includes(a.type);
+    const ahora = new Date();
+    const r = await this.prisma.patrolAlert.update({
+      where: { id },
+      data: { acknowledged_by: usuario, acknowledged_at: ahora, ...(manual && !a.ended_at ? { ended_at: ahora } : {}) },
+    });
     await this.audit.log({ action: 'ATENDER_ALERTA', entity: 'PatrolAlert', entity_id: id, changes: { tipo: a.type, unidad: a.unit_code ?? a.jurisdiction }, performed_by: usuario });
     return r;
   }
@@ -103,7 +116,7 @@ export class AlertasService implements OnModuleInit, OnModuleDestroy {
     this.revisando = true;
     try {
       const condiciones = await this.condiciones();
-      const abiertas = await this.prisma.patrolAlert.findMany({ where: { ended_at: null } });
+      const abiertas = await this.prisma.patrolAlert.findMany({ where: { ended_at: null, type: { in: TIPOS_AUTOMATICOS } } });
       const abiertasPorKey = new Map(abiertas.map((a) => [this.keyDe(a), a]));
       const ahora = new Date();
       for (const c of condiciones) {
@@ -178,6 +191,7 @@ export class AlertasService implements OnModuleInit, OnModuleDestroy {
       if (!m.en_linea || m.fuera_servicio || m.lat == null || m.lng == null) {
         this.quietas.delete(key);
         this.fueraJur.delete(key);
+        this.desvios.delete(key);
         continue;
       }
       // Detenida fuera de una parada de su ruta (solo móviles con ruta del turno y sin despacho)
@@ -199,6 +213,20 @@ export class AlertasService implements OnModuleInit, OnModuleDestroy {
           out.push({ key: `FUERA_JURISDICCION:MOVIL:${m.issi}`, type: 'FUERA_JURISDICCION', resource_type: 'MOVIL', unit_issi: m.issi, unit_code: m.codigo, jurisdiction: plan.jurisdiction, lat: m.lat, lng: m.lng, message: `${m.codigo} está en ${m.jurisdiccion.nombre}, fuera de ${plan.jurisdiction} (su ruta del turno)` });
         }
       } else this.fueraJur.delete(key);
+
+      // Desviada de su ruta: lejos del recorrido trazado y de todas sus paradas pendientes, sin despacho
+      const linea = plan && Array.isArray(plan.route) ? (plan.route as [number, number][]) : null;
+      const pendientes = plan?.stops.filter((s) => !s.completed_at && !s.visited_at) ?? [];
+      if (linea?.length && pendientes.length && !m.despacho_abierto) {
+        const d = Math.min(distanciaALinea(m as any, linea), ...pendientes.map((s) => haversineM(s, m as any)));
+        if (d > DESVIO_M) {
+          const n = (this.desvios.get(key) ?? 0) + 1;
+          this.desvios.set(key, n);
+          if (n >= 2) {
+            out.push({ key: `DESVIADO:MOVIL:${m.issi}`, type: 'DESVIADO', resource_type: 'MOVIL', unit_issi: m.issi, unit_code: m.codigo, jurisdiction: plan!.jurisdiction, lat: m.lat, lng: m.lng, message: `${m.codigo} se desvió ${Math.round(d / 10) * 10} m de su ruta${plan!.jurisdiction ? ` en ${plan!.jurisdiction}` : ''}` });
+          }
+        } else this.desvios.delete(key);
+      } else this.desvios.delete(key);
     }
 
     // Jurisdicción sin móvil con GPS en servicio

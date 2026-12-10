@@ -137,7 +137,9 @@ export function verifyAndroidAttestation(chainB64: string[], policy: Attestation
   if (!appIdRaw) throw new AttestationError('ATTESTATION_APP', 'La attestation no identifica a la app');
   const appId = AsnConvert.parse(toBuf(appIdRaw), AttestationApplicationId);
   const packages = appId.packageInfos.map((p) => toBuf(p.packageName).toString('utf8'));
-  if (!packages.includes(policy.packageName))
+  // ANDROID_PACKAGE_NAME admite varias apps separadas por coma (APK MIT y app de la móvil APP_DESPACHO)
+  const permitidos = policy.packageName.split(',').map((p) => p.trim()).filter(Boolean);
+  if (!packages.some((p) => permitidos.includes(p)))
     throw new AttestationError('ATTESTATION_APP', 'La llave no fue creada por la app SIVECAM');
   const allowed = policy.signatureDigests.map(normDigest).filter(Boolean);
   if (allowed.length) {
