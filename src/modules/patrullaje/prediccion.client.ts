@@ -1,4 +1,4 @@
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { LatLng, haversineM } from './geo.util';
 
 export interface Jurisdiccion {
@@ -31,6 +31,7 @@ function dentroAnillo(p: LatLng, anillo: Anillo): boolean {
 @Injectable()
 export class PrediccionClient {
   private readonly logger = new Logger(PrediccionClient.name);
+  private avisadoSinFiltro = false;
   private jurCache: { at: number; lista: PoligonoJur[]; geojson: any } | null = null;
   private readonly JUR_TTL_MS = 60 * 60 * 1000;
   // Si el motor está caído no se reintenta en cada consulta: se espera COOLDOWN_MS y se avisa una sola vez.
@@ -50,12 +51,15 @@ export class PrediccionClient {
         headers: { 'x-api-key': process.env.PREDICCION_API_KEY ?? '' },
         signal: AbortSignal.timeout(timeoutMs),
       });
+      // Un 4xx es un pedido que el motor no acepta (parámetro fuera de rango): el motor está vivo, no se marca caído
+      if (res.status >= 400 && res.status < 500) throw new BadRequestException(`Motor predictivo: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
       const json = (await res.json()) as T;
       if (this.avisado) this.logger.log('Motor predictivo disponible de nuevo');
       this.avisado = false;
       return json;
     } catch (e: any) {
+      if (e instanceof BadRequestException) throw e;
       this.caidoHasta = Date.now() + this.COOLDOWN_MS;
       if (!this.avisado) {
         this.logger.warn(
@@ -67,6 +71,11 @@ export class PrediccionClient {
     }
   }
 
+  /** Qué predijo la IA de delitos por turno/día/semana, cuánto acertó y cómo se reajustó. */
+  aprendizaje(dias = 30) {
+    return this.get(`/api/aprendizaje?dias=${dias}`, 20000);
+  }
+
   estado() {
     return this.get('/api/health', 5000);
   }
@@ -75,7 +84,9 @@ export class PrediccionClient {
     const q = new URLSearchParams({
       dias: String(p.dias ?? 1),
       top: String(p.top ?? 20),
-      grupo: p.grupo ?? 'TODOS',
+      // Zonas de riesgo del despacho y de la ruta inteligente: solo incidencias DELICTIVAS (las de la capa
+      // "Incidencias Delictivas" del mapa de cámaras). ZONAS_RIESGO_GRUPO=TODOS vuelve a todas las incidencias.
+      grupo: p.grupo ?? (process.env.ZONAS_RIESGO_GRUPO || 'DELICTIVA'),
       min_dist_m: String(p.minDistM ?? 350),
     });
     if (p.turno) q.set('turno', p.turno);
@@ -85,8 +96,21 @@ export class PrediccionClient {
     );
   }
 
-  incidenciasRecientes(horas = 12, limit = 300) {
-    return this.get<{ rows: any[] }>(`/api/incidencias/recientes?horas=${horas}&limit=${limit}`);
+  /**
+   * Incidencias de las últimas `horas`. Por defecto solo DELICTIVAS (subtipos de la capa "Incidencias Delictivas"):
+   * así lo usan el mapa de calor y los pesos de la ruta inteligente. Si el motor todavía no conoce el filtro (no se
+   * reinició) devuelve todas, con los grupos generales: se descartan para no mezclar delitos con lo demás.
+   */
+  async incidenciasRecientes(horas = 12, limit = 300, grupo: 'DELICTIVA' | 'TODOS' = 'DELICTIVA', turno?: 'MANANA' | 'TARDE' | 'NOCHE') {
+    const q = `horas=${horas}&limit=${limit}&grupo=${grupo}${turno ? `&turno=${turno}` : ''}`;
+    const r = await this.get<{ rows: any[]; grupo?: string }>(`/api/incidencias/recientes?${q}`);
+    if (grupo === 'DELICTIVA' && r.grupo !== 'DELICTIVA') {
+      if (!this.avisadoSinFiltro) this.logger.warn('El motor no filtra incidencias delictivas (reinícialo para tomar el cambio): no se usan las recientes');
+      this.avisadoSinFiltro = true;
+      return { ...r, rows: [] };
+    }
+    this.avisadoSinFiltro = false;
+    return r;
   }
 
   // ─── Jurisdicciones (GeoJSON del motor) ─────────────────────────────────────

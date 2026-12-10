@@ -13,6 +13,7 @@ import {
   IsLongitude,
   IsNotEmpty,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   Matches,
@@ -249,4 +250,152 @@ export class ServicioDto {
   @IsString()
   @MaxLength(200)
   motivo?: string;
+}
+
+/** Configuración del motor de rutas inteligentes. */
+export class ConfigRutasDto {
+  // Peso por tipo de delito { ROBO: 9, VIDA: 10, ... } (0 a 10)
+  @IsOptional()
+  @IsObject()
+  pesos?: Record<string, number>;
+
+  // null = no recalcular solas
+  @IsOptional()
+  @IsIn([null, 5, 10, 15, 20, 30, 60])
+  recalcular_min?: number | null;
+
+  @IsOptional()
+  @IsIn([6, 24, 72, 168, 360, 720])
+  horas_calor?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(240)
+  no_repetir_min?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  alertas_camaras?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  repetir_zonas?: boolean;
+}
+
+export class AgregarParadaDto {
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  lat: number;
+
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  lng: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  motivo?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(120)
+  permanencia_min?: number;
+}
+
+export class BloqueoDto {
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  lat: number;
+
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  lng: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(30)
+  @Max(1000)
+  radio_m?: number;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  motivo: string;
+
+  // Horas que dura el bloqueo (sin valor: hasta que se quite)
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(720)
+  horas?: number;
+}
+
+export class AlertaCamaraDto {
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  lat: number;
+
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  lng: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  camara?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(300)
+  nota: string;
+}
+
+export class MensajeDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(300)
+  texto: string;
+}
+
+export class FijarDto {
+  @IsBoolean()
+  fijar: boolean;
+}
+
+export class VehiculoDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(15)
+  placa?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  modelo?: string;
+
+  // Lectura del tablero ahora (km)
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(3000000)
+  odometro_km?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(3000000)
+  proximo_mantenimiento_km?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  bodycam?: string;
 }
