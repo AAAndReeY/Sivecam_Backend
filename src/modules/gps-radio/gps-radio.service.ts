@@ -1,9 +1,12 @@
-import { BadRequestException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 
 // Clase de la radio para SIVECAM: con asignación local manda la asignación; si no, el tipo de Dolphin.
 // Dolphin: 1 = CAMION, 2 = AUTOMOVIL, 3 = MOTO, 7 = PERSONA, 0 = sin tipo.
+/** Móvil sin radio TETRA registrada en SIVECAM (desde la app o la web): su id empieza con "APP-". */
+export const esMovilSinRadio = (issi: string) => /^APP-[A-Z0-9-]{1,36}$/.test(String(issi));
+
 export const CLASES_RADIO = ['CAMIONETA', 'MOTO', 'A_PIE'] as const;
 function claseDolphin(idUnidad: any): 'CAMIONETA' | 'MOTO' | 'A_PIE' | 'OTRO' {
   const id = Number(idUnidad);
@@ -84,8 +87,19 @@ export class GpsRadioService {
     });
   }
 
-  listarAsignaciones() {
-    return this.prisma.radioAssignment.findMany({ orderBy: { unit_code: 'asc' } });
+  /** Asignaciones locales. Las móviles sin radio (APP-xx) dicen además quién la usa ahora en la app. */
+  async listarAsignaciones() {
+    const [filas, turnos] = await Promise.all([
+      this.prisma.radioAssignment.findMany({ orderBy: { unit_code: 'asc' } }),
+      this.prisma.unitAppLink.findMany({ where: { ended_at: null }, select: { unit_issi: true, username: true, fix_at: true } }),
+    ]);
+    const enUso = new Map(turnos.map((t) => [t.unit_issi, t]));
+    return filas.map((f) => ({
+      ...f,
+      sin_radio: esMovilSinRadio(f.issi),
+      en_uso_por: enUso.get(f.issi)?.username ?? null,
+      ultimo_gps_app: enUso.get(f.issi)?.fix_at ?? null,
+    }));
   }
 
   async asignarRadio(
@@ -95,9 +109,12 @@ export class GpsRadioService {
   ) {
     const codigo = String(dto?.codigo ?? '').trim();
     const tipo = String(dto?.tipo ?? '').toUpperCase();
-    if (!/^\d{3,10}$/.test(String(issi))) throw new BadRequestException('ISSI inválido');
+    const sinRadio = esMovilSinRadio(issi);
+    if (!sinRadio && !/^\d{3,10}$/.test(String(issi))) throw new BadRequestException('ISSI inválido');
     if (!codigo || codigo.length > 60) throw new BadRequestException('El código de la móvil es obligatorio (máx. 60 caracteres)');
     if (!(CLASES_RADIO as readonly string[]).includes(tipo)) throw new BadRequestException('Tipo debe ser CAMIONETA, MOTO o A_PIE');
+    // Una móvil sin radio (APP-xx) solo existe como vehículo: no puede ser personal a pie
+    if (sinRadio && tipo === 'A_PIE') throw new BadRequestException('Una móvil sin radio debe ser CAMIONETA o MOTO');
     const data = {
       unit_code: codigo,
       unit_kind: tipo,
@@ -112,6 +129,15 @@ export class GpsRadioService {
   }
 
   async quitarAsignacion(issi: string, usuario?: string) {
+    // Una móvil sin radio desaparece del mapa al quitarla: no se borra si alguien la está usando
+    if (esMovilSinRadio(issi)) {
+      const [turno, despacho] = await Promise.all([
+        this.prisma.unitAppLink.findFirst({ where: { unit_issi: issi, ended_at: null } }),
+        this.prisma.dispatch.findFirst({ where: { resource_type: 'MOVIL', unit_issi: issi, status: { in: ['ASIGNADO', 'EN_LUGAR'] } } }),
+      ]);
+      if (turno) throw new ConflictException(`La está usando ${turno.username} en la app. Que termine su turno antes de borrarla.`);
+      if (despacho) throw new ConflictException('Tiene un despacho abierto. Ciérralo antes de borrarla.');
+    }
     const r = await this.prisma.radioAssignment.deleteMany({ where: { issi: String(issi) } });
     this.asigCache = null;
     if (r.count) await this.audit.log({ action: 'QUITAR_ASIGNACION_RADIO', entity: 'RadioAssignment', entity_id: String(issi), performed_by: usuario });
@@ -309,8 +335,14 @@ export class GpsRadioService {
       throw new InternalServerErrorException('Error al obtener histórico GPS');
     }
 
-    const raw = JSON.parse(res.data) as any[];
-    console.log('[buscar_historico] total puntos raw:', raw.length, raw[0]);
+    // Dolphin a veces responde 200 con un error de su base en texto (p. ej. "SQLSTATE[...]") en vez de JSON
+    let raw: any[];
+    try {
+      raw = JSON.parse(res.data);
+    } catch {
+      throw new BadGatewayException(`El servidor GPS de las radios no devolvió el histórico de ${issi}`);
+    }
+    if (!Array.isArray(raw)) raw = [];
 
     return raw.map((u) => ({
       id: u._id,
