@@ -8,6 +8,8 @@ import { AppMovilController } from './app-movil/app-movil.controller';
 import { AppMovilService } from './app-movil/app-movil.service';
 import { CamarasService } from './camaras.service';
 import { DespachoService } from './despacho.service';
+import { FotosDespachoService } from './fotos.service';
+import { FichaMovilService } from './ficha.service';
 import { MovilesService } from './moviles.service';
 import { DespachoController, PatrullajeController } from './patrullaje.controller';
 import { PatrullajeService } from './patrullaje.service';
@@ -32,6 +34,8 @@ import { SupervisionService } from './supervision.service';
     SupervisionService,
     AppEventosService,
     AppMovilService,
+    FotosDespachoService,
+    FichaMovilService,
   ],
 })
 export class PatrullajeModule {}

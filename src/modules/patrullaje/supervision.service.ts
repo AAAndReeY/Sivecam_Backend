@@ -2,12 +2,12 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Shift } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { GpsRadioService } from '../gps-radio/gps-radio.service';
-import { haversineM, parseDolphinDate } from './geo.util';
+import { haversineM } from './geo.util';
 import { MovilesService } from './moviles.service';
 import { PatrullajeService, RADIO_VISITA_M } from './patrullaje.service';
 import { PrediccionClient } from './prediccion.client';
 import { clasificar, normalizarTipo } from './tipos-incidencia';
-import { TURNOS, formatoLima, turnoActual, ventanaTurno } from './turnos.util';
+import { TURNOS, turnoActual, ventanaTurno } from './turnos.util';
 
 /**
  * Supervisión y reportes (fase 4): cobertura real del turno frente a las zonas de riesgo (mapa de calor),
@@ -58,6 +58,11 @@ export class SupervisionService {
     private readonly prediccion: PrediccionClient,
   ) {}
 
+  /** Precisión de la IA de delitos (lo mide el motor predictivo al cerrar cada turno, día y semana). */
+  aprendizajeIA(dias: number) {
+    return this.prediccion.aprendizaje(dias);
+  }
+
   private resolver(fecha?: string, turno?: Shift) {
     const actual = turnoActual();
     const shift = turno ?? actual.shift;
@@ -82,14 +87,12 @@ export class SupervisionService {
     ]);
     const moviles: { codigo: string; issi: string; jurisdiccion: string | null; puntos: [number, number][]; total: number }[] = [];
     if (hasta > v.inicio) {
-      const [fd, hd] = formatoLima(v.inicio).split(' ');
-      const [fh, hh] = formatoLima(hasta).split(' ');
       await Promise.all(
         planes.map(async (p) => {
           try {
-            const puntos = (await this.gps.findHistorico(p.unit_issi, fd, hd, fh, hh))
-              .map((x: any) => ({ lat: Number(x.latitud), lng: Number(x.longitud), t: parseDolphinDate(x.fechaHora) }))
-              .filter((x) => x.t && x.t >= v.inicio && x.t <= hasta);
+            // Radio y/o GPS del celular (las móviles sin radio solo tienen el de la app)
+            const puntos = (await this.moviles.recorrido('MOVIL', p.unit_issi, v.inicio, hasta))
+              .filter((x) => x.t >= v.inicio && x.t <= hasta);
             const paso = Math.max(1, Math.ceil(puntos.length / MAX_PUNTOS_POR_MOVIL));
             moviles.push({
               codigo: p.unit_code ?? p.unit_issi,

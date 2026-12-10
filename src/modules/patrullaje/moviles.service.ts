@@ -5,7 +5,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AppEventosService } from './app-movil/app-eventos.service';
 import { haversineM, parseDolphinDate } from './geo.util';
 import { PrediccionClient } from './prediccion.client';
-import { formatoLima } from './turnos.util';
+import { formatoLima, turnoActual } from './turnos.util';
 
 // La clase de cada radio (CAMIONETA / MOTO / A_PIE) la calcula GpsRadioService: tipo de Dolphin
 // o, si existe, la asignación local hecha en SIVECAM (Gestión de Radios GPS > Asignar a móvil).
@@ -14,6 +14,8 @@ import { formatoLima } from './turnos.util';
 export const MINUTOS_EN_LINEA = 10;
 // Radio y bodycam a menos de esta distancia se consideran el mismo sereno.
 const MISMO_SERENO_M = 30;
+// Un punto de la radio se descarta si la app mandó posición a menos de esto (la app guarda cada 10 s o 25 m)
+const RADIO_CUBIERTA_POR_APP_MS = 5 * 60 * 1000;
 
 export type TipoRecurso = 'MOVIL' | 'RADIO' | 'BODYCAM';
 
@@ -43,6 +45,16 @@ export interface Movil extends Recurso {
   fuente_gps: 'RADIO' | 'APP' | null;
   // App de la móvil vinculada en este turno (APP_DESPACHO), si hay
   app: { usuario: string; dispositivo: string | null; ultimo_reporte: string | null; conectada: boolean } | null;
+  // Ruta de patrullaje activa en el turno actual (inteligente o manual), con cuántas paradas ya hizo
+  ruta: RutaDeMovil | null;
+}
+
+export interface RutaDeMovil {
+  plan_id: string;
+  tipo: 'INTELIGENTE' | 'MANUAL';
+  titulo: string | null;
+  paradas: number;
+  hechas: number;
 }
 
 // Móviles sin radio TETRA: se registran en RadioAssignment con un código que empieza así (p. ej. APP-01)
@@ -84,6 +96,29 @@ export class MovilesService {
     return new Map(abiertos.map((d) => [`${d.resource_type}:${d.unit_issi}`, d.id]));
   }
 
+  /** Rutas activas del turno actual, por ISSI (si hubiera dos, manda la manual: la orden tiene prioridad). */
+  async rutasActivas(): Promise<Map<string, RutaDeMovil>> {
+    const t = turnoActual();
+    const planes = await this.prisma.patrolPlan.findMany({
+      where: { date: new Date(t.fecha), shift: t.shift, status: 'ACTIVO' },
+      select: { id: true, source: true, title: true, unit_issi: true, stops: { select: { visited_at: true, completed_at: true } } },
+      orderBy: { created_at: 'desc' },
+    });
+    const out = new Map<string, RutaDeMovil>();
+    for (const p of planes) {
+      const previa = out.get(p.unit_issi);
+      if (previa && (previa.tipo === 'MANUAL' || p.source !== 'MANUAL')) continue;
+      out.set(p.unit_issi, {
+        plan_id: p.id,
+        tipo: p.source === 'MANUAL' ? 'MANUAL' : 'INTELIGENTE',
+        titulo: p.title,
+        paradas: p.stops.length,
+        hechas: p.stops.filter((s) => s.completed_at || s.visited_at).length,
+      });
+    }
+    return out;
+  }
+
   private async fueraDeServicio() {
     const rows = await this.prisma.unitServiceStatus.findMany({ where: { fuera_servicio: true } });
     return new Map(rows.map((r) => [r.key, r.motivo ?? '']));
@@ -123,23 +158,35 @@ export class MovilesService {
           })
         : Promise.resolve([]),
     ]);
-    const puntos = [
-      ...(radio as any[])
-        .map((p: any) => ({ lat: Number(p.latitud), lng: Number(p.longitud), t: parseDolphinDate(p.fechaHora), velocidad: Number(p.velocidad) || 0 }))
-        .filter((p) => p.t && coordValida(p.lat, p.lng)),
-      ...app.map((p) => ({ lat: p.lat, lng: p.lng, t: p.recorded_at, velocidad: p.speed_kmh })),
-    ] as Punto[];
-    return app.length ? puntos.sort((a, b) => a.t.getTime() - b.t.getTime()) : puntos;
+    const puntosRadio = (radio as any[])
+      .map((p: any) => ({ lat: Number(p.latitud), lng: Number(p.longitud), t: parseDolphinDate(p.fechaHora), velocidad: Number(p.velocidad) || 0 }))
+      .filter((p) => p.t && coordValida(p.lat, p.lng)) as Punto[];
+    if (!app.length) return puntosRadio;
+    const puntosApp: Punto[] = app.map((p) => ({ lat: p.lat, lng: p.lng, t: p.recorded_at, velocidad: p.speed_kmh }));
+    // Donde hay app manda la app: la radio solo rellena los ratos sin app. Mezclar las dos fuentes a la vez hace
+    // zigzag entre posiciones distintas y suma km que la móvil no recorrió (km del día, odómetro, cobertura).
+    const tiemposApp = puntosApp.map((p) => p.t.getTime());
+    const conApp = (ms: number) => {
+      let lo = 0, hi = tiemposApp.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tiemposApp[mid] < ms) lo = mid + 1;
+        else hi = mid;
+      }
+      return Math.abs(tiemposApp[lo] - ms) <= RADIO_CUBIERTA_POR_APP_MS || (lo > 0 && Math.abs(tiemposApp[lo - 1] - ms) <= RADIO_CUBIERTA_POR_APP_MS);
+    };
+    return [...puntosApp, ...puntosRadio.filter((p) => !conApp(p.t.getTime()))].sort((a, b) => a.t.getTime() - b.t.getTime());
   }
 
   // ─── Móviles (radio TETRA fija en el vehículo) ─────────────────────────────
   async listar(): Promise<Movil[]> {
-    const [radios, abiertos, fuera, app, sinRadio] = await Promise.all([
+    const [radios, abiertos, fuera, app, sinRadio, rutas] = await Promise.all([
       this.gps.findAllIncludingOffline(),
       this.despachosAbiertos(),
       this.fueraDeServicio(),
       this.posicionesApp(),
       this.prisma.radioAssignment.findMany({ where: { issi: { startsWith: PREFIJO_SIN_RADIO }, unit_kind: { not: 'A_PIE' } } }),
+      this.rutasActivas().catch(() => new Map<string, RutaDeMovil>()),
     ]);
     const ahora = Date.now();
     const out: Movil[] = [];
@@ -182,6 +229,7 @@ export class MovilesService {
           ? { usuario: a.username, dispositivo: a.device, ultimo_reporte: a.fix_at?.toISOString() ?? null, conectada: this.appEventos.conectados(issi) > 0 }
           : null,
         despacho_abierto: abiertos.get(`MOVIL:${issi}`) ?? null,
+        ruta: rutas.get(issi) ?? null,
         fuera_servicio: fuera.has(`MOVIL:${issi}`),
         fuera_servicio_motivo: fuera.get(`MOVIL:${issi}`) ?? null,
         jurisdiccion: lat != null && lng != null ? await this.prediccion.jurisdiccionDe({ lat, lng }) : null,

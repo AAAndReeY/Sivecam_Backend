@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   Logger,
@@ -17,6 +18,7 @@ import { AsignarDto, CerrarDto, TipoIncidenciaDto } from './dto';
 import { ORDEN_PRIORIDAD, clasePorDefecto, clasificar, normalizarTipo } from './tipos-incidencia';
 import { AppEventosService } from './app-movil/app-eventos.service';
 import { despachoParaApp } from './app-movil/formato';
+import { MOTIVOS_RECHAZO, MotivoRechazo } from './novedades';
 
 // Llegada automática: la radio de la móvil asignada reporta a esta distancia o menos del punto.
 export const RADIO_LLEGADA_M = 75;
@@ -33,6 +35,11 @@ const MINUTOS_GPS_VIEJO = 5;
 // Despacho atrasado: sin llegada después de 1.5 veces el tiempo estimado, y nunca antes de este mínimo.
 const ATRASO_MIN_S = 10 * 60;
 const TIPOS_TTL_MS = 60_000;
+// Móvil haciendo una ruta de patrullaje: se le suma este tiempo al ordenar (se prefiere una libre sin ruta si
+// llega casi igual de rápido). Si es la única o la más cercana por mucho, igual se sugiere: el despacho manda.
+const PENALIDAD_RUTA_S = 180;
+// La unidad tiene estos segundos para aceptar en la app; si no responde, se avisa a la central.
+export const SEGUNDOS_ACEPTAR = 15;
 
 type RutaCalles = Awaited<ReturnType<typeof rutaPorCalles>>;
 type ConfigTipos = Map<string, { corto: string; prioridad: string; categoria: string | null }>;
@@ -165,6 +172,21 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
     return { horas, rows: out };
   }
 
+  /** Puntos de incidencias DELICTIVAS recientes (solo lat, lng y tipo de delito) para el mapa de calor. Si el motor no acepta más de 72 h, usa 72. */
+  async calorIncidencias(horas = 72, turno?: 'MANANA' | 'TARDE' | 'NOCHE') {
+    let r: { rows: any[] };
+    let usadas = horas;
+    try {
+      r = await this.prediccion.incidenciasRecientes(horas, 20000, 'DELICTIVA', turno);
+    } catch (e) {
+      if (!(e instanceof BadRequestException)) throw e;
+      // Motor sin reiniciar: acepta hasta 7 días y no filtra por turno
+      usadas = Math.min(168, horas);
+      r = await this.prediccion.incidenciasRecientes(usadas, 5000, 'DELICTIVA');
+    }
+    return { horas: usadas, pedidas: horas, turno: turno ?? null, rows: (r.rows ?? []).map((x: any) => ({ lat: x.lat, lng: x.lon, grupo: x.grupo })) };
+  }
+
   /** Ranking de móviles para un punto: prefiltro en línea recta y luego tiempo por calles (una sola consulta). */
   async sugerir(lat: number, lng: number, user?: any) {
     const destino = { lat, lng };
@@ -186,6 +208,7 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
         gps_viejo: (p.m.minutos_sin_reporte ?? 0) > MINUTOS_GPS_VIEJO,
         ocupada: !!p.m.despacho_abierto,
         despacho_abierto: p.m.despacho_abierto,
+        ruta: p.m.ruta,
         otra_jurisdiccion: !!(jurPunto && p.m.jurisdiccion && p.m.jurisdiccion.id !== jurPunto.id),
         recta_m: Math.round(p.recta),
         distance_m: matriz[i].distance_m,
@@ -193,7 +216,12 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
         fuente: matriz[i].fuente,
       }))
       // Libres primero; entre libres, las de GPS fresco antes que las de posición vieja; luego por tiempo por calles
-      .sort((a, b) => Number(a.ocupada) - Number(b.ocupada) || Number(a.gps_viejo) - Number(b.gps_viejo) || a.duration_s - b.duration_s)
+      .sort(
+        (a, b) =>
+          Number(a.ocupada) - Number(b.ocupada) ||
+          Number(a.gps_viejo) - Number(b.gps_viejo) ||
+          a.duration_s + (a.ruta ? PENALIDAD_RUTA_S : 0) - (b.duration_s + (b.ruta ? PENALIDAD_RUTA_S : 0)),
+      )
       .map((r, i) => ({ ...r, rank: i + 1, razon: this.razonSugerencia(r, i) }));
     const aPie = (await this.moviles.aPieCerca(destino, RADIO_A_PIE_M)).slice(0, 8).map((g, i) => {
       const r = g.principal;
@@ -234,7 +262,16 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
 
   /** Una línea que explica el lugar de cada móvil en el ranking. */
   private razonSugerencia(
-    r: { ocupada: boolean; gps_viejo: boolean; otra_jurisdiccion: boolean; minutos_sin_reporte: number | null; duration_s: number; fuente: string; jurisdiccion: string | null },
+    r: {
+      ocupada: boolean;
+      gps_viejo: boolean;
+      otra_jurisdiccion: boolean;
+      minutos_sin_reporte: number | null;
+      duration_s: number;
+      fuente: string;
+      jurisdiccion: string | null;
+      ruta: { tipo: string; paradas: number; hechas: number } | null;
+    },
     i: number,
   ) {
     if (r.ocupada) return 'Ya atiende otro despacho';
@@ -243,6 +280,7 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
     else partes.push(`${Math.round(r.duration_s / 60)} min por calles`);
     if (r.gps_viejo) partes.push(`posición de hace ${r.minutos_sin_reporte} min`);
     if (r.otra_jurisdiccion) partes.push(`viene de ${r.jurisdiccion}`);
+    if (r.ruta) partes.push(`deja su ruta ${r.ruta.tipo === 'MANUAL' ? 'manual' : 'inteligente'} (${r.ruta.hechas}/${r.ruta.paradas}) y la retoma al cerrar`);
     if (r.fuente !== 'osrm') partes.push('tiempo estimado');
     return partes.join(', ');
   }
@@ -287,6 +325,10 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
       performed_by: usuario,
     });
     this.avisarApp(d);
+    // Con la app conectada: si no acepta ni rechaza en 15 s, la central recibe el aviso
+    if (tipo === 'MOVIL' && (movil as any).app) {
+      setTimeout(() => void this.revisarSinRespuesta(d.id), (SEGUNDOS_ACEPTAR + 1) * 1000);
+    }
     return this.conTiempos(d, movil);
   }
 
@@ -347,7 +389,7 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
         llegada_a_cierre_s: seg(d.arrived_at, d.closed_at ?? (d.status === 'EN_LUGAR' ? ahora : null)),
       },
       movil_actual: movil
-        ? { lat: movil.lat, lng: movil.lng, minutos_sin_reporte: movil.minutos_sin_reporte, en_linea: movil.en_linea }
+        ? { lat: movil.lat, lng: movil.lng, minutos_sin_reporte: movil.minutos_sin_reporte, en_linea: movil.en_linea, con_app: !!movil.app }
         : null,
       distancia_actual_m,
       ruta,
@@ -373,6 +415,13 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
     try {
       const abiertos = await this.prisma.dispatch.findMany({ where: { status: 'ASIGNADO' } });
       if (!abiertos.length) return;
+      const limite = Date.now() - (SEGUNDOS_ACEPTAR + 5) * 1000;
+      for (const d of abiertos) {
+        if (d.resource_type === 'MOVIL' && !d.accepted_at && !d.en_route_at && !d.no_response_at && d.assigned_at.getTime() < limite && d.assigned_at.getTime() > limite - 10 * 60_000) {
+          const conApp = await this.prisma.unitAppLink.count({ where: { unit_issi: d.unit_issi, ended_at: null } });
+          if (conApp) await this.revisarSinRespuesta(d.id);
+        }
+      }
       const recursos = await this.recursosDe(abiertos);
       for (const d of abiertos) {
         const m = recursos.get(`${d.resource_type}:${d.unit_issi}`);
@@ -380,24 +429,48 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
         const reporte = new Date(m.ultimo_reporte);
         if (reporte <= d.assigned_at) continue;
         if (haversineM(m as any, d) <= RADIO_LLEGADA_M) {
-          const act = await this.prisma.dispatch.update({
-            where: { id: d.id },
-            data: { status: 'EN_LUGAR', arrived_at: reporte },
-          });
-          this.avisarApp(act);
-          await this.audit.log({
-            action: 'LLEGADA_AUTOMATICA',
-            entity: 'Dispatch',
-            entity_id: d.id,
-            changes: { movil: d.unit_code, respuesta_s: Math.round((reporte.getTime() - d.assigned_at.getTime()) / 1000) },
-            performed_by: 'SISTEMA',
-          });
+          await this.llegadaAutomatica(d, reporte);
         }
       }
     } catch (e: any) {
       this.logger.warn(`Revisión de llegadas falló: ${e?.message}`);
     } finally {
       this.revisando = false;
+    }
+  }
+
+  /** Marca EN_LUGAR por GPS (solo si sigue ASIGNADO, por si la central o la app lo marcaron a la vez). */
+  private async llegadaAutomatica(d: { id: string; unit_code: string | null; assigned_at: Date }, reporte: Date) {
+    const n = await this.prisma.dispatch.updateMany({
+      where: { id: d.id, status: 'ASIGNADO' },
+      data: { status: 'EN_LUGAR', arrived_at: reporte, arrival_source: 'GPS' },
+    });
+    if (!n.count) return;
+    const act = await this.prisma.dispatch.findUnique({ where: { id: d.id } });
+    if (act) this.avisarApp(act);
+    await this.audit.log({
+      action: 'LLEGADA_AUTOMATICA',
+      entity: 'Dispatch',
+      entity_id: d.id,
+      changes: { movil: d.unit_code, respuesta_s: Math.round((reporte.getTime() - d.assigned_at.getTime()) / 1000) },
+      performed_by: 'SISTEMA',
+    });
+  }
+
+  /**
+   * Llegada al instante con el GPS del celular: se revisa cada vez que la app manda su posición,
+   * sin esperar la revisión periódica. El sereno no tiene que tocar "Llegué".
+   */
+  async revisarLlegadaApp(issi: string, p: { lat: number; lng: number; fecha: Date }) {
+    try {
+      const abiertos = await this.prisma.dispatch.findMany({
+        where: { unit_issi: issi, resource_type: 'MOVIL', status: 'ASIGNADO', assigned_at: { lt: p.fecha } },
+      });
+      for (const d of abiertos) {
+        if (haversineM(p, d) <= RADIO_LLEGADA_M) await this.llegadaAutomatica(d, p.fecha);
+      }
+    } catch (e: any) {
+      this.logger.warn(`Revisión de llegada de la app falló: ${e?.message}`);
     }
   }
 
@@ -409,9 +482,100 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
     if (d.status === 'EN_LUGAR') return d;
     const r = await this.prisma.dispatch.update({
       where: { id },
-      data: { status: 'EN_LUGAR', arrived_at: d.arrived_at ?? new Date() },
+      data: { status: 'EN_LUGAR', arrived_at: d.arrived_at ?? new Date(), arrival_source: accion === 'LLEGADA_APP' ? 'APP' : 'CENTRAL' },
     });
     await this.audit.log({ action: accion, entity: 'Dispatch', entity_id: id, changes: { movil: d.unit_code }, performed_by: usuario });
+    this.avisarApp(r);
+    return r;
+  }
+
+  /** Pasaron los 15 s y la unidad no aceptó ni rechazó en la app: alerta para la central (una sola vez). */
+  async revisarSinRespuesta(id: string) {
+    try {
+      const n = await this.prisma.dispatch.updateMany({
+        where: { id, status: 'ASIGNADO', accepted_at: null, rejected_at: null, en_route_at: null, no_response_at: null },
+        data: { no_response_at: new Date() },
+      });
+      if (!n.count) return;
+      const d = await this.prisma.dispatch.findUnique({ where: { id } });
+      if (!d) return;
+      await this.prisma.patrolAlert.create({
+        data: {
+          type: 'SIN_RESPUESTA',
+          resource_type: 'MOVIL',
+          unit_issi: d.unit_issi,
+          unit_code: d.unit_code,
+          lat: d.lat,
+          lng: d.lng,
+          message: `${d.unit_code ?? 'La móvil'} no respondió en ${SEGUNDOS_ACEPTAR} s al despacho ${d.incident_code ?? d.incident_type ?? ''}`.trim(),
+        },
+      });
+      await this.audit.log({ action: 'DESPACHO_SIN_RESPUESTA', entity: 'Dispatch', entity_id: id, changes: { movil: d.unit_code }, performed_by: 'SISTEMA' });
+    } catch (e: any) {
+      this.logger.warn(`Revisión de respuesta falló: ${e?.message}`);
+    }
+  }
+
+  /** La unidad aceptó en la app ("Aceptar e ir"): queda en camino. */
+  async aceptar(id: string, usuario?: string) {
+    const d = await this.prisma.dispatch.findUnique({ where: { id } });
+    if (!d) throw new NotFoundException('Despacho no encontrado');
+    if (d.status !== 'ASIGNADO') throw new ConflictException('El despacho ya no está pendiente');
+    if (d.accepted_at) return d;
+    const ahora = new Date();
+    const r = await this.prisma.dispatch.update({ where: { id }, data: { accepted_at: ahora, en_route_at: d.en_route_at ?? ahora } });
+    // Si ya había saltado "sin respuesta", se cierra sola al aceptar
+    await this.prisma.patrolAlert.updateMany({
+      where: { type: 'SIN_RESPUESTA', unit_issi: d.unit_issi, ended_at: null },
+      data: { ended_at: ahora },
+    });
+    await this.audit.log({
+      action: 'ACEPTAR_DESPACHO',
+      entity: 'Dispatch',
+      entity_id: id,
+      changes: { movil: d.unit_code, segundos: Math.round((ahora.getTime() - d.assigned_at.getTime()) / 1000) },
+      performed_by: usuario,
+    });
+    this.avisarApp(r);
+    return r;
+  }
+
+  /** "No puedo atender" desde la app: el despacho se cancela con el motivo y la central debe reasignar. */
+  async rechazar(id: string, motivo: MotivoRechazo, nota: string | undefined, usuario?: string) {
+    const d = await this.prisma.dispatch.findUnique({ where: { id } });
+    if (!d) throw new NotFoundException('Despacho no encontrado');
+    if (d.status !== 'ASIGNADO') throw new ConflictException('Ya no puedes rechazar este despacho');
+    const texto = nota?.trim() || null;
+    if (motivo === 'OTRO' && !texto) throw new ConflictException('Escribe por qué no puedes atender');
+    const ahora = new Date();
+    const etiqueta = MOTIVOS_RECHAZO[motivo] ?? motivo;
+    const r = await this.prisma.dispatch.update({
+      where: { id },
+      data: {
+        status: 'CANCELADO',
+        closed_at: ahora,
+        rejected_at: ahora,
+        reject_reason: motivo,
+        reject_note: texto,
+        result: 'RECHAZADO',
+        closed_source: 'APP',
+        closed_by: usuario ?? null,
+        notes: [d.notes, `No puede atender: ${etiqueta}${texto ? ` (${texto})` : ''}`].filter(Boolean).join(' | '),
+      },
+    });
+    await this.prisma.patrolAlert.updateMany({ where: { type: 'SIN_RESPUESTA', unit_issi: d.unit_issi, ended_at: null }, data: { ended_at: ahora } });
+    await this.prisma.patrolAlert.create({
+      data: {
+        type: 'RECHAZO_DESPACHO',
+        resource_type: 'MOVIL',
+        unit_issi: d.unit_issi,
+        unit_code: d.unit_code,
+        lat: d.lat,
+        lng: d.lng,
+        message: `${d.unit_code ?? 'La móvil'} no puede atender ${d.incident_code ?? d.incident_type ?? 'el despacho'}: ${etiqueta}${texto ? ` (${texto})` : ''}. Reasigna la emergencia.`,
+      },
+    });
+    await this.audit.log({ action: 'RECHAZAR_DESPACHO', entity: 'Dispatch', entity_id: id, changes: { movil: d.unit_code, motivo: etiqueta, ...(texto ? { nota: texto } : {}) }, performed_by: usuario });
     this.avisarApp(r);
     return r;
   }
@@ -422,7 +586,7 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
     if (!d) throw new NotFoundException('Despacho no encontrado');
     if (d.status !== 'ASIGNADO') throw new ConflictException('El despacho ya no está pendiente de llegada');
     if (d.en_route_at) return d;
-    const r = await this.prisma.dispatch.update({ where: { id }, data: { en_route_at: new Date() } });
+    const r = await this.prisma.dispatch.update({ where: { id }, data: { en_route_at: new Date(), accepted_at: d.accepted_at ?? new Date() } });
     await this.audit.log({
       action: 'EN_CAMINO_APP',
       entity: 'Dispatch',
@@ -434,7 +598,7 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
     return r;
   }
 
-  async cerrar(id: string, cancelado: boolean, dto: CerrarDto = {}, usuario?: string) {
+  async cerrar(id: string, cancelado: boolean, dto: CerrarDto = {}, usuario?: string, origen: 'APP' | 'CENTRAL' = 'CENTRAL') {
     const d = await this.prisma.dispatch.findUnique({ where: { id } });
     if (!d) throw new NotFoundException('Despacho no encontrado');
     if (d.status === 'CERRADO' || d.status === 'CANCELADO') throw new ConflictException('Este despacho ya está cerrado');
@@ -445,6 +609,8 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
         status: cancelado ? 'CANCELADO' : 'CERRADO',
         closed_at: new Date(),
         result: dto.resultado ?? (cancelado ? 'OTRO' : 'ATENDIDO'),
+        closed_source: origen,
+        closed_by: usuario ?? null,
         notes: notas ? [d.notes, notas].filter(Boolean).join(' | ') : d.notes,
       },
     });
@@ -452,7 +618,7 @@ export class DespachoService implements OnModuleInit, OnModuleDestroy {
       action: cancelado ? 'CANCELAR_DESPACHO' : 'CERRAR_DESPACHO',
       entity: 'Dispatch',
       entity_id: id,
-      changes: { movil: d.unit_code, resultado: r.result, ...(notas ? { notas } : {}) },
+      changes: { movil: d.unit_code, resultado: r.result, origen, ...(notas ? { notas } : {}) },
       performed_by: usuario,
     });
     this.avisarApp(r);

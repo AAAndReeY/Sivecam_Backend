@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseFloatPipe,
@@ -11,13 +12,17 @@ import {
   Put,
   Query,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { CustomRoleGuard, JwtAuthGuard, ModuleKey, ModuleOp } from '../auth/guard';
 import { DespachoService } from './despacho.service';
+import { FotosDespachoService } from './fotos.service';
 import { AlertasService } from './alertas.service';
 import { SupervisionService } from './supervision.service';
-import { AsignarDto, CerrarDto, GenerarRutasDto, RutaManualDto, ServicioDto, TipoIncidenciaDto } from './dto';
+import { AgregarParadaDto, AlertaCamaraDto, AsignarDto, BloqueoDto, CerrarDto, ConfigRutasDto, FijarDto, GenerarRutasDto, MensajeDto, RutaManualDto, ServicioDto, TipoIncidenciaDto, VehiculoDto } from './dto';
+import { FichaMovilService } from './ficha.service';
 import { MovilesService } from './moviles.service';
 import { PatrullajeService } from './patrullaje.service';
 import { parseShift } from './turnos.util';
@@ -43,7 +48,68 @@ export class PatrullajeController {
     private readonly moviles: MovilesService,
     private readonly alertas: AlertasService,
     private readonly supervision: SupervisionService,
+    private readonly ficha: FichaMovilService,
   ) {}
+
+  /** Ficha del móvil: indicadores del día, incidencias atendidas, recorrido, últimos 14 días, tripulación y vehículo. */
+  @Get('moviles/:issi/ficha')
+  fichaMovil(@Param('issi') issi: string, @Query('fecha') fecha?: string, @Query('ligera') ligera?: string) {
+    return this.ficha.ficha(issi, fecha, ligera === '1' || ligera === 'true');
+  }
+
+  @ModuleOp('edit')
+  @Put('moviles/:issi/vehiculo')
+  vehiculo(@Param('issi') issi: string, @Body() dto: VehiculoDto, @Req() req: any) {
+    return this.ficha.guardarVehiculo(issi, dto, req.user?.username);
+  }
+
+  /** Mensaje de la central a la app de la móvil (le llega al instante si está conectada). */
+  @ModuleOp('edit')
+  @Post('moviles/:issi/mensajes')
+  mensaje(@Param('issi') issi: string, @Body() dto: MensajeDto, @Req() req: any) {
+    return this.patrullaje.enviarMensaje(issi, dto.texto, req.user?.username);
+  }
+
+  @Get('mensajes')
+  mensajes(@Query('issi') issi?: string, @Query('horas') horas?: string) {
+    return this.patrullaje.mensajes(issi, num(horas, 12, 1, 72));
+  }
+
+  /** Motor de rutas inteligentes: pesos por tipo, recálculo automático, ventana de calor y reglas. */
+  @Get('config')
+  config() {
+    return this.patrullaje.config();
+  }
+
+  @ModuleOp('edit')
+  @Put('config')
+  guardarConfig(@Body() dto: ConfigRutasDto, @Req() req: any) {
+    return this.patrullaje.guardarConfig(dto, req.user?.username);
+  }
+
+  @Get('bloqueos')
+  bloqueos() {
+    return this.patrullaje.bloqueos();
+  }
+
+  @ModuleOp('edit')
+  @Post('bloqueos')
+  bloquear(@Body() dto: BloqueoDto, @Req() req: any) {
+    return this.patrullaje.bloquear(dto, req.user?.username);
+  }
+
+  @ModuleOp('edit')
+  @Delete('bloqueos/:id')
+  desbloquear(@Param('id', ParseUUIDPipe) id: string, @Req() req: any) {
+    return this.patrullaje.desbloquear(id, req.user?.username);
+  }
+
+  /** Hecho visto en una cámara (MIT): alerta en la central y punto caliente para las rutas. */
+  @ModuleOp('create')
+  @Post('alertas-camara')
+  alertaCamara(@Body() dto: AlertaCamaraDto, @Req() req: any) {
+    return this.patrullaje.alertaCamara(dto, req.user?.username);
+  }
 
   @Get('estado')
   estado() {
@@ -141,6 +207,35 @@ export class PatrullajeController {
     return this.patrullaje.anular(id, req.user?.username);
   }
 
+  @ModuleOp('edit')
+  @Post('planes/:id/recalcular')
+  recalcular(@Param('id', ParseUUIDPipe) id: string, @Req() req: any) {
+    return this.patrullaje.recalcular(id, req.user?.username);
+  }
+
+  @ModuleOp('edit')
+  @Patch('planes/:id/fijar')
+  fijar(@Param('id', ParseUUIDPipe) id: string, @Body() dto: FijarDto, @Req() req: any) {
+    return this.patrullaje.fijar(id, dto.fijar, req.user?.username);
+  }
+
+  @ModuleOp('edit')
+  @Post('planes/:id/paradas')
+  agregarParada(@Param('id', ParseUUIDPipe) id: string, @Body() dto: AgregarParadaDto, @Req() req: any) {
+    return this.patrullaje.agregarParada(id, dto, req.user?.username);
+  }
+
+  @ModuleOp('edit')
+  @Delete('paradas/:id')
+  quitarParada(@Param('id', ParseUUIDPipe) id: string, @Req() req: any) {
+    return this.patrullaje.quitarParada(id, req.user?.username);
+  }
+
+  @Post('planes/:id/enviar')
+  enviarRuta(@Param('id', ParseUUIDPipe) id: string, @Req() req: any) {
+    return this.patrullaje.enviarRuta(id, req.user?.username);
+  }
+
   @Post('planes/:id/verificar')
   verificar(@Param('id', ParseUUIDPipe) id: string, @Query('desde') desde?: string) {
     return this.patrullaje.verificar(id, desde === 'turno');
@@ -160,6 +255,7 @@ export class DespachoController {
   constructor(
     private readonly despacho: DespachoService,
     private readonly supervision: SupervisionService,
+    private readonly fotos: FotosDespachoService,
   ) {}
 
   /** Indicadores de un turno (informe a la Subgerencia). */
@@ -168,10 +264,24 @@ export class DespachoController {
     return this.supervision.indicadores(fecha, parseShift(turno));
   }
 
+  /** Precisión de la IA de delitos: qué predijo, cuántos delitos cayeron en sus zonas y cómo mejora. */
+  @Get('aprendizaje-ia')
+  aprendizajeIA(@Query('dias') dias?: string) {
+    return this.supervision.aprendizajeIA(num(dias, 30, 1, 365));
+  }
+
   /** Bitácora: quién despachó, canceló, cerró o cambió rutas. `incidencia` filtra por código o unidad. */
   @Get('bitacora')
   bitacora(@Query('horas') horas?: string, @Query('incidencia') incidencia?: string) {
     return this.supervision.bitacora(num(horas, 24, 1, 24 * 31), incidencia);
+  }
+
+  /** Puntos de las incidencias recientes para el mapa de calor (6 h a 7 días). */
+  @Get('calor-incidencias')
+  calorIncidencias(@Query('horas') horas?: string, @Query('turno') turno?: string) {
+    const t = turno ? turno.toUpperCase() : undefined;
+    if (t && !['MANANA', 'TARDE', 'NOCHE'].includes(t)) throw new BadRequestException('Turno inválido (MANANA, TARDE o NOCHE)');
+    return this.despacho.calorIncidencias(num(horas, 72, 1, 8760), t as 'MANANA' | 'TARDE' | 'NOCHE' | undefined);
   }
 
   @Get('incidencias')
@@ -185,8 +295,26 @@ export class DespachoController {
   }
 
   @Get()
-  listar(@Query('horas') horas?: string) {
-    return this.despacho.listar(num(horas, 24, 1, 24 * 31));
+  async listar(@Query('horas') horas?: string) {
+    const lista = await this.despacho.listar(num(horas, 24, 1, 24 * 31));
+    // Cantidad de fotos que tomó la unidad (las fotos se piden aparte al abrirlas)
+    const fotos = await this.fotos.contar(lista.map((d) => d.id));
+    return lista.map((d) => ({ ...d, fotos: fotos.get(d.id) ?? 0 }));
+  }
+
+  /** Fotos que la unidad tomó desde la app de la móvil. */
+  @Get(':id/fotos')
+  listarFotos(@Param('id', ParseUUIDPipe) id: string) {
+    return this.fotos.listar(id);
+  }
+
+  /** Imagen de una foto (solo con sesión: no hay URL pública). */
+  @Get('fotos/:fotoId')
+  async foto(@Param('fotoId', ParseUUIDPipe) fotoId: string, @Res() res: Response) {
+    const f = await this.fotos.archivo(fotoId);
+    // Se responde directo (sin el envoltorio { message, data }) para que llegue la imagen tal cual
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.type(f.mime).send(f.buffer);
   }
 
   @Get('metricas')
