@@ -1,13 +1,21 @@
 import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  IsBoolean,
   IsEmail,
+  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
+  Max,
   MaxLength,
+  Min,
   MinLength,
 } from 'class-validator';
+import { TIME_RE } from '../../auth/access-schedule';
 
 export class CreateUserDto {
   @IsString()
@@ -51,4 +59,41 @@ export class CreateUserDto {
   @IsUUID()
   @IsNotEmpty()
   custom_role_id: string;
+
+  // Sesiones simultáneas permitidas. Si no se envía: 50 para OPERATOR, 1 para el resto.
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  @IsOptional()
+  max_sessions?: number;
+
+  // Solo puede ingresar desde la app móvil vinculada (fuerza 1 sesión)
+  @IsBoolean()
+  @IsOptional()
+  mobile_only?: boolean;
+
+  // Horario de acceso (hora de Lima, "HH:MM"). null en ambos = sin restricción.
+  // Si access_end <= access_start el turno termina al día siguiente.
+  @Matches(TIME_RE, { message: 'access_start debe tener el formato HH:MM' })
+  @IsOptional()
+  access_start?: string | null;
+
+  @Matches(TIME_RE, { message: 'access_end debe tener el formato HH:MM' })
+  @IsOptional()
+  access_end?: string | null;
+
+  // Días permitidos: 1 = lunes … 7 = domingo
+  @IsArray()
+  @ArrayMaxSize(7)
+  @ArrayUnique()
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  @Max(7, { each: true })
+  @IsOptional()
+  access_days?: number[];
+
+  // Muestra el pin de "mi ubicación" en el mapa
+  @IsBoolean()
+  @IsOptional()
+  show_location_pin?: boolean;
 }

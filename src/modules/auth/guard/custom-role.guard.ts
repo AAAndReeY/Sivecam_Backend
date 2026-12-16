@@ -43,6 +43,19 @@ export class CustomRoleGuard implements CanActivate {
             });
             if (hasPnpAccess) return true;
           }
+          // Fallback: la lista de bodycams también la usan la capa de rutas y el
+          // panel de gestión de bodycams
+          if (layerKey === 'bodycams' && operation === 'read') {
+            const [rutasLayer, gestion] = await Promise.all([
+              this.prisma.roleLayerPermission.findFirst({
+                where: { custom_role_id: user.custom_role_id, layer_key: 'rutasBodycams' },
+              }),
+              this.prisma.roleModulePermission.findFirst({
+                where: { custom_role_id: user.custom_role_id, module_key: 'bodycams', can_access: true },
+              }),
+            ]);
+            if (rutasLayer || gestion) return true;
+          }
           // Fallback: la capa agregada 'robos' se cumple si el usuario tiene acceso al dashboard
           // de serenos O tiene cualquier capa individual de incidencia asignada
           if (layerKey === 'robos' && operation === 'read') {
@@ -97,11 +110,15 @@ export class CustomRoleGuard implements CanActivate {
           // Fallback de lectura: módulos que requieren leer catálogos de otro módulo
           const readFallbackMap: Record<string, string[]> = {
             // catálogo requerido → módulos que otorgan acceso de lectura
-            'tipos-incidencia':       ['incidencias-pnp', 'subtipos-incidencia', 'modalidades-incidencia'],
-            'subtipos-incidencia':    ['incidencias-pnp', 'modalidades-incidencia'],
-            'modalidades-incidencia': ['incidencias-pnp'],
+            'tipos-incidencia':       ['incidencias-pnp', 'subtipos-incidencia', 'modalidades-incidencia', 'reportes-incidencias'],
+            'subtipos-incidencia':    ['incidencias-pnp', 'modalidades-incidencia', 'reportes-incidencias'],
+            'modalidades-incidencia': ['incidencias-pnp', 'reportes-incidencias'],
             'comisarias':             ['incidencias-pnp'],
             'roles':                  ['usuarios'],
+            // El modulo de Reportes consolida Serenazgo + PNP: quien puede ver
+            // reportes puede LEER incidencias PNP (crear/editar/borrar siguen
+            // exigiendo el modulo 'incidencias-pnp' propio).
+            'incidencias-pnp':        ['reportes-incidencias'],
           };
           const fallbackParents = readFallbackMap[moduleKey];
           if (fallbackParents) {

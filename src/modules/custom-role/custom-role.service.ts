@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable } from '@nestjs/comm
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { SessionEventsService } from '../session-events';
 import { paginationHelper, timezoneHelper } from '../../common/helpers';
 import { CreateCustomRoleDto, FilterCustomRoleDto, UpdateCustomRoleDto } from './dto';
 
@@ -11,7 +12,7 @@ type Caller = { system_slug: string | null; username: string };
 export class CustomRoleService {
   private readonly include = {
     module_permissions: {
-      select: { module_key: true, can_access: true, can_create: true, can_edit: true, can_delete: true, visible_fields: true },
+      select: { module_key: true, can_access: true, can_create: true, can_edit: true, can_delete: true, visible_fields: true, export_fields: true },
     },
     layer_permissions: {
       select: { layer_key: true },
@@ -22,6 +23,7 @@ export class CustomRoleService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly sessionEvents: SessionEventsService,
   ) {}
 
   async create(dto: CreateCustomRoleDto, caller?: Caller) {
@@ -41,6 +43,7 @@ export class CustomRoleService {
               can_edit:       m.can_edit       ?? false,
               can_delete:     m.can_delete     ?? false,
               visible_fields: m.visible_fields ?? [],
+              export_fields:  m.export_fields  ?? [],
             })),
           },
           layer_permissions: {
@@ -104,6 +107,7 @@ export class CustomRoleService {
                 can_edit:       m.can_edit       ?? false,
                 can_delete:     m.can_delete     ?? false,
                 visible_fields: m.visible_fields ?? [],
+                export_fields:  m.export_fields  ?? [],
               })),
             },
           }),
@@ -125,6 +129,7 @@ export class CustomRoleService {
         performed_by: caller?.username,
       });
 
+      await this.sessionEvents.notifyRoleChanged(id);
       return role;
     } catch (e) {
       this.handlePrismaError(e);
@@ -146,6 +151,7 @@ export class CustomRoleService {
       changes: { name: role.name },
       performed_by: caller?.username,
     });
+    await this.sessionEvents.notifyRoleChanged(id);
     return { action, id };
   }
 
@@ -284,6 +290,9 @@ export class CustomRoleService {
           : m === 'camaras-vecinales'
             ? (def.cameraFields?.vecinal ?? [])
             : [],
+        // Vacio = sin restriccion en el panel administrativo. Se afina por rol
+        // desde Gestion de Roles; el acceso al Excel va por 'camaras-vecinales-export'.
+        export_fields: [],
       }));
 
       // Buscar por system_slug o nombre
@@ -336,16 +345,21 @@ export class CustomRoleService {
       }
     }
 
+    // Los roles base se re-sincronizaron: todos los conectados recargan permisos
+    this.sessionEvents.notifyPermsChanged();
     return { created: Object.keys(createdIds).length };
   }
 
   async getMyPermissions(userId: string) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      select: { custom_role_id: true },
+      select: { custom_role_id: true, show_location_pin: true },
     });
     if (!user?.custom_role_id) return null;
-    return this.getRoleById(user.custom_role_id);
+    // Opciones propias del usuario (no del rol): viajan aquí para que el front las
+    // refresque con el mismo aviso/polling de permisos
+    const role = await this.getRoleById(user.custom_role_id);
+    return { ...role, show_location_pin: user.show_location_pin };
   }
 
   private async getRoleById(id: string, toggle = false) {
