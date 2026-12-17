@@ -40,6 +40,7 @@ import {
 } from './device/android-attestation';
 import { GOOGLE_ATTESTATION_ROOTS_PEM } from './device/google-attestation-roots';
 import { checkSchedule, outOfScheduleMessage } from './access-schedule';
+import { isInternalAccessAllowed, parseInternalAccessIps } from '../../common/network/client-ip';
 
 const CHALLENGE_TTL_MS = 2 * 60 * 1000;
 
@@ -51,6 +52,7 @@ const MOBILE_ONLY_MSG = 'Este usuario solo puede ingresar desde la app móvil au
 
 @Injectable()
 export class AuthService {
+  private readonly internalAccessIps: Set<string>;
   private readonly mobileAccessTtl: string;
   private readonly mobileRefreshTtlDays: number;
   private readonly attestation: {
@@ -68,6 +70,7 @@ export class AuthService {
     private audit: AuditService,
     config: ConfigService,
   ) {
+    this.internalAccessIps = parseInternalAccessIps(config.get<string>('INTERNAL_ACCESS_IPS'));
     this.mobileAccessTtl = config.get<string>('MOBILE_ACCESS_TOKEN_TTL') || '15m';
     this.mobileRefreshTtlDays = Number(config.get('MOBILE_REFRESH_TTL_DAYS')) || 30;
     this.attestation = {
@@ -98,6 +101,7 @@ export class AuthService {
         password: true,
         max_sessions: true,
         mobile_only: true,
+        network_access: true,
         device_public_key: true,
         access_start: true,
         access_end: true,
@@ -109,6 +113,9 @@ export class AuthService {
     if (!user || !(await bcrypt.compare(password, user.password)))
       throw new UnauthorizedException('Credenciales inválidas');
     const { id } = user;
+
+    if (!isInternalAccessAllowed(user.network_access, meta.ip ?? null, this.internalAccessIps))
+      throw deviceError(ForbiddenException, 403, 'NETWORK_ACCESS_RESTRICTED', 'Esta cuenta solo puede ingresar desde la red autorizada.');
 
     // Horario de acceso: fuera de su horario no puede ingresar
     if (!checkSchedule(user).allowed)
@@ -183,7 +190,7 @@ export class AuthService {
 
   // Renueva el access token de una sesión móvil: exige el refresh token y una firma nueva
   // del dispositivo, así un token robado no se puede renovar fuera del celular vinculado.
-  async refresh(dto: RefreshTokenDto) {
+  async refresh(dto: RefreshTokenDto, clientIp: string | null = null) {
     const ended = (code = 'SESSION_ENDED', message = 'Sesión finalizada, vuelva a ingresar') =>
       deviceError(UnauthorizedException, 401, code, message);
 
@@ -204,6 +211,7 @@ export class AuthService {
             username: true,
             deleted_at: true,
             mobile_only: true,
+            network_access: true,
             device_public_key: true,
             access_start: true,
             access_end: true,
@@ -227,6 +235,7 @@ export class AuthService {
       throw ended('SESSION_EXPIRED', 'Tu sesión expiró, vuelve a ingresar');
     const { user } = session;
     if (user.deleted_at || !user.mobile_only || !user.device_public_key) throw ended();
+    if (!isInternalAccessAllowed(user.network_access, clientIp, this.internalAccessIps)) throw ended('NETWORK_ACCESS_RESTRICTED', 'Esta cuenta solo puede ingresar desde la red autorizada.');
     if (!checkSchedule(user).allowed) {
       await this.sessionChannel.revokeSessions([session.id], OUT_OF_SCHEDULE);
       throw ended(OUT_OF_SCHEDULE, outOfScheduleMessage(user));
@@ -266,7 +275,7 @@ export class AuthService {
   // inicio de sesión revoca esta sesión. EventSource no permite headers, el token va por query.
   // El canal se cierra cuando el token expira ('token-expired'): con un token renovado
   // (refresh) el cliente vuelve a conectarse; si no, la conexión no sobrevive al token.
-  async sessionEvents(token: string): Promise<Observable<MessageEvent>> {
+  async sessionEvents(token: string, clientIp: string | null = null): Promise<Observable<MessageEvent>> {
     const ended = (code: string, message: string) =>
       of<MessageEvent>({ type: 'session-ended', data: { code, message } });
     let payload: JwtPayload & { exp?: number };
@@ -283,7 +292,7 @@ export class AuthService {
             revoked_at: true,
             revoked_reason: true,
             is_mobile: true,
-            user: { select: { mobile_only: true, access_start: true, access_end: true, access_days: true } },
+            user: { select: { mobile_only: true, network_access: true, access_start: true, access_end: true, access_days: true } },
           },
         })
       : null;
@@ -295,6 +304,8 @@ export class AuthService {
     }
     if (session.user.mobile_only && !session.is_mobile)
       return ended('MOBILE_ONLY', MOBILE_ONLY_MSG);
+    if (!isInternalAccessAllowed(session.user.network_access, clientIp, this.internalAccessIps))
+      return ended('NETWORK_ACCESS_RESTRICTED', 'Esta cuenta solo puede ingresar desde la red autorizada.');
     // Al terminar el horario, SessionEventsService.sweepSchedules cierra esta conexión
     if (!checkSchedule(session.user).allowed) {
       await this.sessionChannel.revokeSessions([payload.sid], OUT_OF_SCHEDULE);

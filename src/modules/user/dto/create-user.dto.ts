@@ -4,6 +4,7 @@ import {
   IsArray,
   IsBoolean,
   IsEmail,
+  IsEnum,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -15,6 +16,7 @@ import {
   Min,
   MinLength,
 } from 'class-validator';
+import { NetworkAccess } from '@prisma/client';
 import { TIME_RE } from '../../auth/access-schedule';
 
 export class CreateUserDto {
@@ -71,6 +73,11 @@ export class CreateUserDto {
   @IsBoolean()
   @IsOptional()
   mobile_only?: boolean;
+
+  // PUBLIC permite acceso desde cualquier red; INTERNAL limita la cuenta a IPs autorizadas.
+  @IsEnum(NetworkAccess)
+  @IsOptional()
+  network_access?: NetworkAccess;
 
   // Horario de acceso (hora de Lima, "HH:MM"). null en ambos = sin restricción.
   // Si access_end <= access_start el turno termina al día siguiente.
