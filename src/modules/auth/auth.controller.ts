@@ -3,6 +3,7 @@ import { AuthService } from './auth.service';
 import { DeviceChallengeDto, LoginDto, RefreshTokenDto } from './dto';
 import { JwtAuthGuard } from './guard';
 import { SuccessMessage } from './decorators';
+import { getClientIp } from '../../common/network/client-ip';
 
 @Controller('auth')
 export class AuthController {
@@ -13,7 +14,7 @@ export class AuthController {
   login(@Body() dto: LoginDto, @Req() req: any) {
     return this.authService.login(dto, {
       user_agent: req.headers['user-agent'],
-      ip: req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip,
+      ip: getClientIp(req) ?? undefined,
     });
   }
 
@@ -29,13 +30,13 @@ export class AuthController {
   @Post('refresh')
   @HttpCode(200)
   @SuccessMessage('Token renovado')
-  refresh(@Body() dto: RefreshTokenDto) {
-    return this.authService.refresh(dto);
+  refresh(@Body() dto: RefreshTokenDto, @Req() req: any) {
+    return this.authService.refresh(dto, getClientIp(req));
   }
 
   @Sse('session-events')
-  sessionEvents(@Query('token') token: string) {
-    return this.authService.sessionEvents(token);
+  sessionEvents(@Query('token') token: string, @Req() req: any) {
+    return this.authService.sessionEvents(token, getClientIp(req));
   }
 
   @UseGuards(JwtAuthGuard)

@@ -40,6 +40,11 @@ enum Rol {
   PNP
 }
 
+enum NetworkAccess {
+  PUBLIC
+  INTERNAL
+}
+
 enum Shift {
   MORNING
   AFTERNOON
@@ -194,6 +199,7 @@ model User {
   max_sessions          Int                   @default(1)
   // Solo puede ingresar desde la app móvil vinculada (firma con llave del Keystore)
   mobile_only           Boolean               @default(false)
+  network_access        NetworkAccess         @default(PUBLIC)
   device_public_key     String?
   device_info           String?
   device_bound_at       DateTime?
