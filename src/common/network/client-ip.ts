@@ -25,5 +25,23 @@ export const getClientIp = (req: any): string | null => {
 export const parseInternalAccessIps = (value?: string | null): Set<string> =>
   new Set((value ?? '').split(',').map(normalizeIp).filter((ip): ip is string => !!ip));
 
-export const isInternalAccessAllowed = (networkAccess: string, ip: string | null, allowedIps: Set<string>) =>
-  networkAccess !== 'INTERNAL' || (!!ip && allowedIps.has(normalizeIp(ip) ?? ''));
+export const isInternalAccessAllowed = (
+  networkAccess: string,
+  ip: string | null,
+  allowedIps: Set<string>,
+) => {
+  if (networkAccess !== 'INTERNAL') return true;
+
+  const normalized = normalizeIp(ip);
+  if (!normalized) return false;
+  if (allowedIps.has(normalized)) return true;
+
+  for (const allowed of allowedIps) {
+    if (allowed.endsWith('/24')) {
+      const prefix = allowed.slice(0, -4); // ej. '192.168.30.0/24' -> '192.168.30.'
+      if (normalized.startsWith(prefix)) return true;
+    }
+  }
+
+  return false;
+};
